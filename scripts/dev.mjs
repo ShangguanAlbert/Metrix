@@ -3,7 +3,6 @@ import net from "node:net";
 import process from "node:process";
 import { buildDevProcessSpecs } from "./dev-runtime.mjs";
 
-const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
 const API_HOST = "127.0.0.1";
 const API_PORT = 8787;
 const API_READY_TIMEOUT_MS = 30000;
@@ -12,13 +11,17 @@ const API_READY_POLL_INTERVAL_MS = 220;
 const children = [];
 let exiting = false;
 
-function run(name, cmd, args) {
-  const child = spawn(cmd, args, {
+function run(name, entry) {
+  const child = spawn(process.execPath, [entry], {
     stdio: "inherit",
     env: process.env,
   });
 
   children.push(child);
+  child.once("error", (error) => {
+    console.error(`[${name}] 启动失败：${error.message}`);
+    shutdown(1);
+  });
 
   child.on("exit", (code, signal) => {
     if (exiting) return;
@@ -43,7 +46,7 @@ function shutdown(code = 0) {
 
   setTimeout(() => {
     for (const child of children) {
-      if (!child.killed) child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
     process.exit(code);
   }, 600);
@@ -89,8 +92,8 @@ async function waitForApiReady() {
 
 async function main() {
   for (const spec of buildDevProcessSpecs()) {
+    run(spec.name, spec.entry);
     if (spec.waitForApiReady) {
-      run(spec.name, npmCmd, spec.npmArgs);
       const ready = await waitForApiReady();
       if (!ready) {
         console.warn(
@@ -99,9 +102,7 @@ async function main() {
           }s; continuing startup anyway.`,
         );
       }
-      continue;
     }
-    run(spec.name, npmCmd, spec.npmArgs);
   }
 }
 

@@ -51,6 +51,14 @@
    - `npm run dev`
    - 该命令会同时启动后端、前端和群聊 `@AI` worker
 
+### Windows 原生开发
+
+将仓库放在 Windows 用户目录（如 `%USERPROFILE%\source\Metrix`），在 PowerShell 中使用 Git for Windows 和与 `.nvmrc` 一致的 Windows 版 Node.js。用 `node -p "process.platform"` 确认输出为 `win32`，再用 `npm.cmd ci` 安装本机依赖。
+
+Docker Desktop 选择 Linux 容器，只运行 MongoDB 和 Redis。首次配置时让 `.env` 中的 `MONGO_URI` 使用与本地 MongoDB 一致的认证信息。全新环境可用 `docker compose up -d --wait mongo redis` 启动；从迁移包恢复的环境请沿用包内的 Compose 项目名和覆盖文件，确保持续使用同一组数据卷。
+
+在 PowerShell 运行 `npm.cmd run dev`，Express、群聊 AI worker 和 Vite 都作为本机 Node 进程启动。浏览器访问 `http://localhost:5173/`，按 Ctrl+C 结束联调。工程和 npm 命令均无需 WSL 或 Ubuntu。
+
 ## 教师登录与开课流程
 
 本平台把“平台管理员”和“授课教师”分开。平台管理员管理全平台的教师、课程、班级、学生、课堂与全局配置；授课教师主动创建或绑定自己的课程，再在课程下维护班级、学生账号、课时和结对小教室。教师的日常登录不需要邀请码。

@@ -2,17 +2,17 @@ export function buildDevProcessSpecs() {
   return [
     {
       name: "server",
-      npmArgs: ["run", "server"],
+      entry: "server/index.js",
       waitForApiReady: true,
     },
     {
       name: "group-chat-ai-worker",
-      npmArgs: ["run", "worker:group-chat-ai"],
+      entry: "server/workers/group-chat-ai-worker.js",
       waitForApiReady: false,
     },
     {
       name: "vite",
-      npmArgs: ["run", "dev:web"],
+      entry: "node_modules/vite/bin/vite.js",
       waitForApiReady: false,
     },
   ];
