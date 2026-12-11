@@ -3,8 +3,9 @@ import { createExerciseEditor } from "../../../features/classroom/coding/exercis
 import { readExercise, resolveExerciseRanges } from "../../../../shared/party-exercise.js";
 import { findImageSourceAtSelection } from "../../../../shared/party-images.js";
 import { resolvePartyPreviewImages } from "../../../features/party/previewImages.js";
+import { getMissingCollaborationUpdate } from "../../../features/party/collaborationSync.js";
 import { readNavigatorUserIds, canDriveParty } from "../../../../shared/party-roles.js";
-import { Bot, CircleAlert, Download, Eye, RefreshCcw, Repeat2, X } from "lucide-react";
+import { Bot, ChevronDown, CircleAlert, Download, Eye, RefreshCcw, Repeat2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { css as cssLanguage } from "@codemirror/lang-css";
@@ -109,6 +110,7 @@ export default function WebCollabPanel({
   const [saveStatus, setSaveStatus] = useState("同步中");
   const [imageTarget, setImageTarget] = useState(null);
   const [imageUploading, setImageUploading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [restoreRevision, setRestoreRevision] = useState("");
   const [syncGeneration, setSyncGeneration] = useState(0);
   const [templateRefresh, setTemplateRefresh] = useState(0);
@@ -125,6 +127,15 @@ export default function WebCollabPanel({
   const [actionSubmitting, setActionSubmitting] = useState(false);
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [actionError, setActionError] = useState("");
+  useEffect(() => {
+    if (readOnlyObserver || !ready || !["正在保存…", "请重试保存"].includes(saveStatus)) return;
+    const preventUnsavedReload = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", preventUnsavedReload);
+    return () => window.removeEventListener("beforeunload", preventUnsavedReload);
+  }, [readOnlyObserver, ready, saveStatus]);
   useEffect(() => {
     if (!readOnlyObserver) captureActivity?.("document_view", { document: activeDocument });
   }, [activeDocument, captureActivity, readOnlyObserver]);
@@ -147,7 +158,11 @@ export default function WebCollabPanel({
       if (request !== previewRequestRef.current) return;
       setPreviewDocument(buildSafePreviewDocument(resolvedHtml, css));
       setDiagnostics(analyzeWebCode(html, css));
-    } catch (error) { if (request === previewRequestRef.current) setActionError(error.message); }
+      return true;
+    } catch (error) {
+      if (request === previewRequestRef.current) setActionError(error.message);
+      return false;
+    }
   }, [roomId, imageAccessToken]);
 
   useEffect(() => {
@@ -235,7 +250,15 @@ export default function WebCollabPanel({
         if (type === "coding_collab_update" && (!session.initialized || Number(payload.documentEpoch || 0) !== session.documentEpoch)) return;
         const update = decodeBase64(payload?.update);
         if (!update) return;
+        const wasInitialized = session.initialized;
         Y.applyUpdate(doc, update, REMOTE_DOCUMENT_ORIGIN);
+        if (type === "coding_collab_sync" && wasInitialized && !readOnlyObserver && permissionRef.current) {
+          const missingUpdate = getMissingCollaborationUpdate(doc, update);
+          if (missingUpdate) {
+            setSaveStatus("正在保存…");
+            callbacksRef.current.onCollaborationUpdate?.(roomId, encodeBase64(missingUpdate), session.documentEpoch);
+          }
+        }
         if (!session.initialized || readOnlyObserver) {
           session.initialized = true;
           const initialHtml = htmlText.toString();
@@ -363,6 +386,8 @@ export default function WebCollabPanel({
   const isDriver = pairReady && canDriveParty(workspace, me?.id);
   permissionRef.current = isDriver && !readOnlyObserver;
   const isNavigator = pairReady && readNavigatorUserIds(workspace).includes(String(me?.id || ""));
+  const canRestore = !readOnlyObserver && Boolean(ownerUserId) && String(ownerUserId) === String(me?.id);
+  const ownerName = resolveMemberName(members, ownerUserId, "");
   const driverName = resolveMemberName(members, workspace?.driverUserId, "等待分配");
   const navigatorName = readNavigatorUserIds(workspace).map((id) => resolveMemberName(members, id, "等待同伴加入")).join("、") || "等待同伴加入";
   const nextDriverName = resolveMemberName(members, readNavigatorUserIds(workspace)[0], "下一位同学");
@@ -456,7 +481,8 @@ export default function WebCollabPanel({
     const html = previewSession?.htmlText.toString() || "";
     const css = sessionRef.current?.cssText.toString() || "";
     const nextDiagnostics = analyzeWebCode(html, css);
-    await renderPreview(html, css);
+    // A newer observer update can supersede this render while the same preview is opening.
+    if ((await renderPreview(html, css)) === false) return;
     if (previewSession !== sessionRef.current || !previewSession?.initialized) return;
     if (openPreview) setPreviewOpen(true);
     if (readOnlyObserver) return;
@@ -486,17 +512,31 @@ export default function WebCollabPanel({
     }
   }
 
-  function downloadWebPage() {
-    const source = buildDownloadDocument(
-      sessionRef.current?.htmlText.toString() || "",
-      sessionRef.current?.cssText.toString() || "",
-    );
-    const url = URL.createObjectURL(new Blob([source], { type: "text/html;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = workspace?.activeWorkspace === "lesson" ? "本课练习.html" : "长期任务.html";
-    link.click();
-    URL.revokeObjectURL(url);
+  async function downloadWebPage() {
+    const session = sessionRef.current;
+    if (exporting || readOnlyObserver || !ready || !session?.initialized) return;
+    const html = session.htmlText.toString();
+    const css = session.cssText.toString();
+    const fileName = workspace?.activeWorkspace === "lesson" ? "本课练习.html" : "长期任务.html";
+    setExporting(true);
+    setActionError("");
+    try {
+      const resolvedHtml = await resolvePartyPreviewImages(html, roomId, imageAccessToken, { inlineExternalImages: true });
+      if (session !== sessionRef.current || !session.initialized) return;
+      const source = buildDownloadDocument(resolvedHtml, css);
+      const url = URL.createObjectURL(new Blob([source], { type: "text/html;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      if (session === sessionRef.current) setActionError(error.message || "导出网页失败，请稍后重试。");
+    } finally {
+      setExporting(false);
+    }
   }
 
   async function submitFeedback(feedback) {
@@ -534,6 +574,17 @@ export default function WebCollabPanel({
       {workspace?.activeWorkspace === "lesson" ? "载入本课模板，练习知识点；进度与长期任务分别保存。" : "持续完善小组作品，进度自动保存，可下次继续。"}
       {!isDriver ? " 由 Driver 带全组切换区域。" : ""}
     </div>
+    {!readOnlyObserver && workspace?.versions?.length ? <div className="party-web-template-bar party-web-history-bar">
+      <label>历史代码
+        <select aria-label="历史代码版本" value={restoreRevision} onChange={(event) => setRestoreRevision(event.target.value)}>
+          <option value="">选择要恢复的代码版本</option>
+          {[...new Map(workspace.versions.map((version) => [version.revision, version])).values()].reverse().map((version) =>
+            <option key={version.revision} value={version.revision}>版本 {version.revision} · {version.savedByName}</option>)}
+        </select>
+      </label>
+      <button type="button" disabled={!canRestore || !ready || !restoreRevision || actionSubmitting} onClick={() => void restoreVersion()}>恢复版本</button>
+      {!canRestore ? <span className="party-web-history-permission">由小组管理员{ownerName}恢复版本。</span> : null}
+    </div> : null}
     <div className="party-web-session-bar">
       <div className="party-web-task-summary">
         <span>当前任务</span>
@@ -593,7 +644,8 @@ export default function WebCollabPanel({
         <div className="party-coding-head-buttons">
           <button type="button" onClick={() => void refreshPreview()} disabled={!ready || (!readOnlyObserver && (!pairReady || !isDriver)) || actionSubmitting}><RefreshCcw size={14} />{readOnlyObserver ? "同步检查" : "运行检查"}</button>
           <button type="button" onClick={() => void refreshPreview({ openPreview: true })} disabled={!ready || actionSubmitting}><Eye size={14} />{readOnlyObserver ? "查看预览" : "预览"}</button>
-          {!readOnlyObserver ? <button type="button" onClick={downloadWebPage} disabled={!ready} title="下载可独立打开的 HTML 文件"><Download size={14} /></button> : null}
+          {!readOnlyObserver ? <button type="button" onClick={() => void downloadWebPage()} disabled={!ready || exporting}
+            aria-label={exporting ? "正在导出网页" : "导出网页"} title="导出包含图片、可独立打开的 HTML 文件"><Download size={14} />{exporting ? "导出中…" : "导出"}</button> : null}
         </div>
       </div>
     </div>
@@ -653,20 +705,12 @@ export default function WebCollabPanel({
       </ul> : null}
     </section>
 
-    {!readOnlyObserver && String(ownerUserId) === String(me?.id) && workspace?.versions?.length ? <div className="party-web-template-bar">
-      <select aria-label="历史代码版本" value={restoreRevision} onChange={(event) => setRestoreRevision(event.target.value)}>
-        <option value="">选择要恢复的代码版本</option>
-        {[...new Map(workspace.versions.map((version) => [version.revision, version])).values()].reverse().map((version) =>
-          <option key={version.revision} value={version.revision}>版本 {version.revision} · {version.savedByName}</option>)}
-      </select>
-      <button type="button" disabled={!restoreRevision || actionSubmitting} onClick={() => void restoreVersion()}>恢复版本</button>
-    </div> : null}
-
-    {latestIntervention ? <section className="party-paia-intervention has-intervention" aria-label="琳琳的协作提示">
-      <div className="party-paia-intervention-head">
-        <strong><Bot size={14} />琳琳</strong>
-        <span>{latestIntervention.feedback ? "已收到你们对这条建议的反馈" : "一起试试这个协作步骤"}</span>
-      </div>
+    {latestIntervention ? <details key={roomId} className="party-paia-intervention has-intervention" aria-label="琳琳的协作提示">
+      <summary className="party-paia-intervention-head">
+        <strong><Bot size={14} />琳琳的协作提示</strong>
+        <span>{latestIntervention.feedback ? "已收到反馈" : "查看建议与反馈"}</span>
+        <ChevronDown size={14} className="party-paia-disclosure-icon" aria-hidden="true" />
+      </summary>
       <>
         <div className="party-paia-prompt"><span>建议下一步</span><p>{latestIntervention.prompt}</p></div>
       {!latestIntervention.feedback && readOnlyObserver ? <div className="party-web-observer-note">教师旁观模式下仅展示琳琳的协作建议，不能代替学生提交反馈。</div>
@@ -694,7 +738,7 @@ export default function WebCollabPanel({
         <small>琳琳已记录这次反馈，并会调整同类情境下的支持方式。</small>
       </div>}
       </>
-    </section> : null}
+    </details> : null}
     {actionError ? <div className="party-web-action-error" role="alert">{actionError}</div> : null}
     {previewOpen ? <div className="party-web-preview-modal-backdrop" role="presentation" onMouseDown={() => setPreviewOpen(false)}>
       <section className="party-web-preview-modal" role="dialog" aria-modal="true" aria-label="网页预览" onMouseDown={(event) => event.stopPropagation()}>

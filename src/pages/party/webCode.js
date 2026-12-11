@@ -72,7 +72,7 @@ export function analyzeWebCode(html, css) {
 }
 
 function isUnsafeUrl(value) {
-  return /^\s*(javascript|vbscript):/i.test(String(value || ""));
+  return /^(javascript|vbscript):/i.test(String(value || "").replace(/\s/g, ""));
 }
 
 function sanitizePreviewHtml(html) {
@@ -85,6 +85,8 @@ function sanitizePreviewHtml(html) {
   }
   const parsed = new DOMParser().parseFromString(source, "text/html");
   parsed.querySelectorAll(Array.from(BLOCKED_PREVIEW_TAGS).join(",")).forEach((element) => element.remove());
+  // Preserve author styles and document attributes, but never author refresh/CSP directives.
+  parsed.querySelectorAll("meta[http-equiv]").forEach((element) => element.remove());
   parsed.querySelectorAll("*").forEach((element) => {
     Array.from(element.attributes).forEach((attribute) => {
       const name = attribute.name.toLowerCase();
@@ -93,31 +95,57 @@ function sanitizePreviewHtml(html) {
       }
     });
   });
-  return parsed.body.innerHTML;
+  return parsed.documentElement.outerHTML;
 }
 
 function escapeStyleEndTag(css) {
   return String(css || "").replace(/<\/style/gi, "<\\/style");
 }
 
+function createWebDocument(html, css) {
+  const parsed = new DOMParser().parseFromString(String(html || ""), "text/html");
+  if (!parsed.documentElement.hasAttribute("lang")) parsed.documentElement.lang = "zh-CN";
+  // The downloaded Blob is UTF-8 even when a pasted document declared another encoding.
+  parsed.querySelectorAll('meta[charset], meta[http-equiv="content-type" i]').forEach((element) => element.remove());
+  const charset = parsed.createElement("meta");
+  charset.setAttribute("charset", "utf-8");
+  parsed.head.prepend(charset);
+  if (!parsed.head.querySelector('meta[name="viewport" i]')) {
+    const viewport = parsed.createElement("meta");
+    viewport.name = "viewport";
+    viewport.content = "width=device-width, initial-scale=1";
+    parsed.head.append(viewport);
+  }
+  const style = parsed.createElement("style");
+  style.textContent = escapeStyleEndTag(css);
+  parsed.head.append(style);
+  return parsed;
+}
+
 export function buildSafePreviewDocument(html, css) {
   const safeHtml = sanitizePreviewHtml(html);
-  const safeCss = escapeStyleEndTag(css);
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; font-src https: data:; style-src 'unsafe-inline' https:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
-  <style>${safeCss}</style>
-</head>
-<body>${safeHtml}</body>
-</html>`;
+  const policy = "default-src 'none'; img-src https: data:; font-src https: data:; style-src 'unsafe-inline' https:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+  // Install the policy before any retained author resources can load.
+  if (typeof DOMParser !== "undefined") {
+    const parsed = createWebDocument(safeHtml, css);
+    const meta = parsed.createElement("meta");
+    meta.httpEquiv = "Content-Security-Policy";
+    meta.content = policy;
+    parsed.head.prepend(meta);
+    return `<!doctype html>\n${parsed.documentElement.outerHTML}`;
+  }
+  const document = buildDownloadDocument(safeHtml, css);
+  return document.replace(/<head\b[^>]*>/i, (head) => `${head}
+  <meta http-equiv="Content-Security-Policy" content="${policy}" />`);
 }
 
 export function buildDownloadDocument(html, css) {
   const source = String(html || "");
+  if (typeof DOMParser !== "undefined") {
+    const parsed = createWebDocument(source, css);
+    return `<!doctype html>\n${parsed.documentElement.outerHTML}`;
+  }
   const style = `<style>\n${escapeStyleEndTag(css)}\n</style>`;
   if (/<\/head\s*>/i.test(source)) return source.replace(/<\/head\s*>/i, `${style}\n</head>`);
-  return `<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8" />\n${style}\n</head>\n<body>\n${source}\n</body>\n</html>\n`;
+  return `<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8" />\n<meta name="viewport" content="width=device-width, initial-scale=1" />\n${style}\n</head>\n<body>\n${source}\n</body>\n</html>\n`;
 }

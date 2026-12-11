@@ -6,10 +6,12 @@ import * as Y from "yjs";
 import { createPartyCodingRealtime } from "../../server/modules/party-coding/realtime.js";
 import { normalizeWorkspace } from "../../server/modules/party-coding/workspace-state.js";
 
-const clone = (value) => deserialize(serialize(value));
 const encode = (value) => Buffer.from(value).toString("base64");
 
-function fixture(t) {
+function fixture(t, { mongoBinary = false } = {}) {
+  const clone = (value) => mongoBinary
+    ? mongoose.mongo.BSON.deserialize(mongoose.mongo.BSON.serialize({ value })).value
+    : deserialize(serialize(value));
   let stored = { roomId: "room", html: "<p>长期作品</p>", css: "p { color: red; }", revision: 1,
     taskStage: "build", driverUserId: "a", navigatorUserId: "b", navigatorUserIds: ["b", "c"],
     versions: [], documentEpoch: 0 };
@@ -183,5 +185,67 @@ test("填空模板在服务端拦截锁定区修改，保存切换和历史恢�
   client.destroy(); client = await f.join();
   await f.edit(client, "再次破坏");
   assert.equal(f.messages.at(-1).type, "coding_collab_reset");
+  client.destroy();
+});
+
+
+test("MongoDB Binary 状态在重启后保留文档身份，已有客户端继续编辑可保存", async (t) => {
+  const f = fixture(t, { mongoBinary: true });
+  const client = await f.join();
+  await f.edit(client, "<p>重启前的作品</p>");
+  await f.service.saveOrSwitchWorkspace(f.options(client));
+  const vectorBefore = encode(Y.encodeStateVector(client));
+  assert.equal(f.read().collaborationState._bsontype, "Binary");
+  await f.service.close();
+  const restarted = createPartyCodingRealtime(f.deps);
+  t.after(() => restarted.close());
+  const meta = { authed: true, userId: "a", joinedRooms: new Set(["room"]) };
+  await restarted.handleWsMessage({ socket: {}, meta, payload: { type: "coding_collab_join", roomId: "room" } });
+  const sync = f.messages.findLast((item) => item.type === "coding_collab_sync");
+  Y.applyUpdate(client, Buffer.from(sync.update, "base64"));
+  assert.equal(client.getText("html").toString(), "<p>重启前的作品</p>");
+  assert.equal(encode(Y.encodeStateVector(client)), vectorBefore);
+  const vector = Y.encodeStateVector(client);
+  client.getText("html").insert(client.getText("html").length, "<p>重连后的新增内容</p>");
+  await restarted.handleWsMessage({ socket: {}, meta, payload: { type: "coding_collab_update", roomId: "room", documentEpoch: sync.documentEpoch,
+    update: encode(Y.encodeStateAsUpdate(client, vector)) } });
+  await restarted.saveOrSwitchWorkspace(f.options(client));
+  assert.equal(f.read().html, "<p>重启前的作品</p><p>重连后的新增内容</p>");
+  client.destroy();
+});
+
+test("MongoDB Binary 状态在工作区往返切换后保留协作文档身份", async (t) => {
+  const f = fixture(t, { mongoBinary: true });
+  let client = await f.join();
+  await f.edit(client, "<h1>原始项目</h1>");
+  const vectorBefore = encode(Y.encodeStateVector(client));
+  await f.service.saveOrSwitchWorkspace(f.options(client, "lesson"));
+  client.destroy(); client = await f.join();
+  await f.service.saveOrSwitchWorkspace(f.options(client, "project"));
+  client.destroy(); client = await f.join();
+  assert.equal(client.getText("html").toString(), "<h1>原始项目</h1>");
+  assert.equal(encode(Y.encodeStateVector(client)), vectorBefore);
+  client.destroy();
+});
+
+test("服务重启后旧客户端的增量修改不能被静默丢弃", async (t) => {
+  const f = fixture(t, { mongoBinary: true });
+  const client = await f.join();
+  await f.edit(client, "<p>学生已完成的段落</p>");
+  await f.service.saveOrSwitchWorkspace(f.options(client));
+  await f.service.close();
+  const restarted = createPartyCodingRealtime(f.deps);
+  t.after(() => restarted.close());
+  const meta = { authed: true, userId: "a", joinedRooms: new Set(["room"]) };
+  await restarted.handleWsMessage({ socket: {}, meta, payload: { type: "coding_collab_join", roomId: "room" } });
+  const sync = f.messages.findLast((item) => item.type === "coding_collab_sync");
+  Y.applyUpdate(client, Buffer.from(sync.update, "base64"));
+  const vector = Y.encodeStateVector(client);
+  const position = client.getText("html").toString().indexOf("学生已完成");
+  client.getText("html").insert(position, "新增内容：");
+  await restarted.handleWsMessage({ socket: {}, meta, payload: { type: "coding_collab_update", roomId: "room", documentEpoch: sync.documentEpoch,
+    update: encode(Y.encodeStateAsUpdate(client, vector)) } });
+  await restarted.close();
+  assert.ok(f.read().html.includes("新增内容："), "学生在编辑器中新增的内容必须实际保存到数据库");
   client.destroy();
 });

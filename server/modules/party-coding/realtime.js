@@ -44,6 +44,13 @@ function encodeUpdate(update) {
   return Buffer.from(update).toString("base64");
 }
 
+function readStoredCollaborationState(value) {
+  // Mongoose lean() returns BSON Binary; reconstructing from text loses Yjs identities.
+  if (Buffer.isBuffer(value)) return value;
+  if (value?._bsontype === "Binary") return value.value();
+  return null;
+}
+
 function decodeUpdate(value) {
   const encoded = String(value || "").trim();
   if (!encoded || encoded.length > MAX_UPDATE_BYTES * 2) return null;
@@ -119,9 +126,7 @@ export function createPartyCodingRealtime(deps) {
     const doc = new Y.Doc();
     const htmlText = doc.getText(DOCUMENT_NAMES.html);
     const cssText = doc.getText(DOCUMENT_NAMES.css);
-    const storedState = Buffer.isBuffer(workspace?.collaborationState)
-      ? workspace.collaborationState
-      : null;
+    const storedState = readStoredCollaborationState(workspace?.collaborationState);
     if (storedState?.length) {
       Y.applyUpdate(doc, new Uint8Array(storedState), SERVER_INITIALIZATION_ORIGIN);
     } else {
@@ -502,8 +507,9 @@ export function createPartyCodingRealtime(deps) {
       }
       const next = snapshotWorkspaceDocument(saved.storedWorkspaces?.[target] || {});
       const nextDoc = new Y.Doc();
-      if (Buffer.isBuffer(next.collaborationState) && next.collaborationState.length) {
-        Y.applyUpdate(nextDoc, new Uint8Array(next.collaborationState), SERVER_INITIALIZATION_ORIGIN);
+      const nextState = readStoredCollaborationState(next.collaborationState);
+      if (nextState?.length) {
+        Y.applyUpdate(nextDoc, new Uint8Array(nextState), SERVER_INITIALIZATION_ORIGIN);
       } else {
         nextDoc.getText("html").insert(0, next.html);
         nextDoc.getText("css").insert(0, next.css);
