@@ -132,6 +132,9 @@ export default defineConfig(() => {
     base: basePath,
     plugins: [react(), createPdfjsAssetPlugin(basePath)],
     server: {
+      fs: {
+        deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.runtime/**"],
+      },
       proxy: buildProxyEntries(basePath),
     },
   };
